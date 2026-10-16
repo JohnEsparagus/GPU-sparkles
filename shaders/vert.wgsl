@@ -40,7 +40,14 @@ fn vert_main(vert:Vertex) -> VertexOut{
     let scale = frameUniform.aspect;
 //now camera is [0] for 
     var viewspace = camera.view * vec4f(vert.particlePos.xyz, 1.0);
-    viewspace = vec4(viewspace.xy + vert.quadPos* vert.scale, viewspace.z, viewspace.w);
+    // motion streaks: stretch the quad along the particle's on-screen velocity
+    let velView = (camera.view * vec4f(vert.velocity.xyz, 0.0)).xy;
+    let speed   = length(velView);
+    let along   = select(vec2f(0.0, 1.0), velView / speed, speed > 0.0001);
+    let across  = vec2f(-along.y, along.x);
+    let stretch = min(1.0 + speed * 0.6, 4.0);
+    let offset  = (across * vert.quadPos.x + along * vert.quadPos.y * stretch) * vert.scale;
+    viewspace = vec4(viewspace.xy + offset, viewspace.z, viewspace.w);
     
     output.position = camera.proj * viewspace;
     output.color = vert.color;

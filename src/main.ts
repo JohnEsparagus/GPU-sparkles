@@ -1,23 +1,12 @@
 import * as Tools from "./tools";
 import * as Camera from "./camera";
+import { Bloom, HDR_FORMAT } from "./bloom";
 import { mat4 } from 'wgpu-matrix';
 import computeShaderCode from '/shaders/compute.wgsl?raw';
 import vertexShaderCode from '/shaders/vert.wgsl?raw';
 
 const INITIAL_LIFE = 2;
 
-let device: GPUDevice ;
-let context: GPUCanvasContext | null;
-let renderPipeline: GPURenderPipeline | null;
-let computePipeline : GPUComputePipeline;
-let vertexBuffer: GPUBuffer ;
-let particleBufferA : GPUBuffer;
-let particleBufferB : GPUBuffer;
-
-
-
-let particleVertexLayout : GPUVertexBufferLayout;
-let adapter :GPUAdapter | null;
 const infoElem = document.querySelector('#info');
 const simParamData = new Float32Array(4);
 const simParamDataU32 = new Uint32Array(simParamData.buffer);
@@ -26,22 +15,13 @@ let cameraData = new Float32Array(32);
         let fovInRadians : number;
         let proj : Float32Array;
 
-let simParamBuffer: GPUBuffer;
-let aspectBuffer: GPUBuffer ;
-let cameraBuffer: GPUBuffer;
-let bindGroup: GPUBindGroup | null;
-let computeBindGroupA: GPUBindGroup | null;
-let computeBindGroupB: GPUBindGroup | null;
 
-let bindGroupLayout: GPUBindGroupLayout;
-let canvas:HTMLCanvasElement;
-let computeBindGroupLayout: GPUBindGroupLayout;
 let time = 0;
 let frameCount = 0;
 let frameTimes: number[] = [];
 let lastReportTime = 0; //deubgging delete later
 let start = performance.now();
-let  vertices = new Float32Array([
+const  vertices = new Float32Array([
   -0.5, -0.6,
   -0.5,  0.6,
    0.5,  0.6,
@@ -53,6 +33,14 @@ let  vertices = new Float32Array([
 
 let scale = 0.1;
 let kNumObjects = 2000;
+const MAX_PARTICLES = 1_000_000; // buffers are sized for this once, the slider picks how many are used
+
+const countSlider = document.querySelector('#count') as HTMLInputElement;
+const countLabel = document.querySelector('#countLabel') as HTMLElement;
+countSlider.addEventListener('input', () => {
+    kNumObjects = Math.round(10 ** Number(countSlider.value)); // log scale: 1,000 .. 1,000,000
+    countLabel.textContent = kNumObjects.toLocaleString();
+});
 let particleData : Float32Array<ArrayBuffer>;
 
 
@@ -78,6 +66,29 @@ const cameraWorldUp: [number, number, number] = [0, 1, 0];
 const cameraSpeed = 2.5;
 
 class Renderer { 
+
+    private device: GPUDevice | undefined ;
+    private context: GPUCanvasContext | null | undefined;
+    private renderPipeline: GPURenderPipeline | null | undefined;
+    private computePipeline : GPUComputePipeline | undefined;
+    private vertexBuffer: GPUBuffer | undefined ;
+    private particleBufferA : GPUBuffer | undefined;
+    private particleBufferB : GPUBuffer | undefined;
+
+    private particleVertexLayout : GPUVertexBufferLayout | undefined;
+    private adapter :GPUAdapter | null | undefined;
+    private simParamBuffer: GPUBuffer | undefined;
+    private aspectBuffer: GPUBuffer | undefined ;
+    private cameraBuffer: GPUBuffer | undefined;
+    private bindGroup: GPUBindGroup | null | undefined;
+    private computeBindGroupA: GPUBindGroup | null | undefined;
+    private computeBindGroupB: GPUBindGroup | null | undefined;
+
+    private bindGroupLayout: GPUBindGroupLayout | undefined;
+    private canvas:HTMLCanvasElement | null | undefined;
+    private computeBindGroupLayout: GPUBindGroupLayout | undefined;
+    private bloom: Bloom | undefined;
+
     constructor(){};
 
     
@@ -88,6 +99,7 @@ class Renderer {
         console.log("WebGPU successful initialisation")
         this.initBuffers();
         await this.initPipelines();
+        this.bloom = new Bloom(this.device!, navigator.gpu.getPreferredCanvasFormat());
         this.initBindGroups();
         this.initListenerSetup();
         requestAnimationFrame(this.frame);
@@ -99,17 +111,17 @@ class Renderer {
             throw new Error("WebGPU not supported on this browser.");
         }
 
-        canvas = document.querySelector("canvas");
-        if (!canvas || canvas == null) {
+        this.canvas = document.querySelector("canvas");
+        if (!this.canvas || this.canvas == null) {
             throw new Error("Canvas elment not found in dom")
         }
 
-        canvas.addEventListener('click', () => {
-            canvas.requestPointerLock();
+        this.canvas.addEventListener('click', () => {
+            this.canvas?.requestPointerLock();
         });
 
         document.addEventListener('mousemove', (event: MouseEvent) => {
-            if (document.pointerLockElement === canvas) {
+            if (document.pointerLockElement === this.canvas) {
                 yaw += event.movementX * sensitivity;
                 
                 pitch -= event.movementY * sensitivity;
@@ -118,19 +130,19 @@ class Renderer {
                 pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
             }
         });        
-        context = canvas.getContext("webgpu");
-        if (!context){
+        this.context = this.canvas.getContext("webgpu");
+        if (!this.context){
             throw new Error("failed to get draw context from canvas)");
         }
     }
 
     async initDevice() {
 
-        adapter = await navigator.gpu.requestAdapter();
-        if (!adapter) {
+        this.adapter = await navigator.gpu.requestAdapter();
+        if (!this.adapter) {
             throw new Error("Failed  to get adapter to GPU");
         }
-        device = await adapter.requestDevice({
+        this.device = await this.adapter.requestDevice({
             requiredLimits:{
                 maxBufferSize: 1073741824,
                 maxStorageBufferBindingSize: 1073741824,                
@@ -139,11 +151,11 @@ class Renderer {
             }
         });
         
-        if (!device){
-            throw new Error("Failed to request device from adapter")
+        if (!this.device){
+            throw new Error("Failed to request device from adapter");
         }
-        context.configure({
-            device, 
+        this.context.configure({
+            device: this.device, 
             format: navigator.gpu.getPreferredCanvasFormat(),
             alphaMode: "premultiplied",
         });
@@ -162,9 +174,9 @@ class Renderer {
     initBuffers() {
         
         const particleStride = 80; //2 * 4, 2*4, 4*4 + 4 + 4 pos scale col life pad
-        particleData = new Float32Array(kNumObjects*(particleStride/4));
+        particleData = new Float32Array(MAX_PARTICLES*(particleStride/4));
 
-        for (let i = 0; i < kNumObjects; i++) {
+        for (let i = 0; i < MAX_PARTICLES; i++) {
             const offset = i * (particleStride/4);
             particleData.set([
                 Math.random()*2 - 1,Math.random()*2 - 1,Math.random()*2 - 1,0,
@@ -180,24 +192,24 @@ class Renderer {
         }
         
 
-        particleBufferA = device.createBuffer({
+        this.particleBufferA = this.device.createBuffer({
             size: particleData.byteLength,
             usage:
             GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
         }); // valid to write to
-        particleBufferB = device.createBuffer({
+        this.particleBufferB = this.device.createBuffer({
             size: particleData.byteLength,
             usage:
             GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
         }); //can read from
 
-        device.queue.writeBuffer(particleBufferA,  0, particleData);
-        device.queue.writeBuffer(particleBufferB,  0, particleData);
+        this.device.queue.writeBuffer(this.particleBufferA,  0, particleData);
+        this.device.queue.writeBuffer(this.particleBufferB,  0, particleData);
 
         
 
 
-       particleVertexLayout = {
+       this.particleVertexLayout = {
        arrayStride: particleStride,
        stepMode: "instance",
        attributes: [
@@ -224,22 +236,22 @@ class Renderer {
        ],
        } 
         
-        simParamBuffer = device.createBuffer({
+        this.simParamBuffer = this.device.createBuffer({
             size:16,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM
         });
 
-        vertexBuffer = device.createBuffer({
+        this.vertexBuffer = this.device.createBuffer({
             size:vertices.byteLength,
             usage: GPUBufferUsage.VERTEX,
             mappedAtCreation: true,
         });
-        new Float32Array(vertexBuffer.getMappedRange()).set(vertices);
-        vertexBuffer.unmap();
+        new Float32Array(this.vertexBuffer.getMappedRange()).set(vertices);
+        this.vertexBuffer.unmap();
     }
     async  initPipelines(){
 
-        computeBindGroupLayout = device.createBindGroupLayout({
+        this.computeBindGroupLayout = this.device.createBindGroupLayout({
             entries:[{
                 binding:0,
                 visibility: GPUShaderStage.COMPUTE,
@@ -258,15 +270,15 @@ class Renderer {
         ],
         });
 
-        const computeShaderModule  : GPUShaderModule = device.createShaderModule({
+        const computeShaderModule  : GPUShaderModule = this.device.createShaderModule({
             code: computeShaderCode
         });
         if (computeShaderModule){
             console.log("ShaderComputeModule successful initialisation");
         }
-        computePipeline = device.createComputePipeline({
-            layout: device.createPipelineLayout({
-                bindGroupLayouts:[computeBindGroupLayout],
+        this.computePipeline = this.device.createComputePipeline({
+            layout: this.device.createPipelineLayout({
+                bindGroupLayouts:[this.computeBindGroupLayout],
             }),
             compute:{
                 module: computeShaderModule,
@@ -301,25 +313,25 @@ class Renderer {
             },
             {
                 shaderLocation:3, //color
-                offset:24,
+                offset:32,
                 format:"float32x4"
             },            {
                 shaderLocation:4, //scale
                 offset:48,
                 format:"float32x2"
             },            {
-                shaderLocation:5, //gravity
+                shaderLocation:5, //life
                 offset:56,
                 format:"float32"
             },
             {
-                shaderLocation:6, //life
+                shaderLocation:6, //gravity
                 offset:60,
                 format:"float32"
             },//rest is padded to 80 autoamatically
         ],
         },];
-        const shaderModule  : GPUShaderModule = device.createShaderModule({
+        const shaderModule  : GPUShaderModule = this.device.createShaderModule({
             code: vertexShaderCode
         });
         if (shaderModule){
@@ -340,7 +352,7 @@ class Renderer {
                 module: shaderModule,
                 entryPoint: "frag_main",
                 targets: [{
-                    format: navigator.gpu.getPreferredCanvasFormat(),
+                    format: HDR_FORMAT, // drawn offscreen, bloom.ts puts it on the canvas
                     blend:{
                         color:{
                             operation: 'add',
@@ -359,25 +371,25 @@ class Renderer {
                 topology: "triangle-list",
             },
         };    
-        renderPipeline = device.createRenderPipeline(pipelineDescriptor);
+        this.renderPipeline = this.device.createRenderPipeline(pipelineDescriptor);
 
     }
 
      initBindGroups(){
-        const aspect = canvas.width / canvas.height ;
-        aspectBuffer = device.createBuffer({
+        const aspect = this.canvas.width / this.canvas.height ;
+        this.aspectBuffer = this.device.createBuffer({
             size: 16,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
 
-        cameraBuffer = device.createBuffer({
+        this.cameraBuffer = this.device.createBuffer({
             size:128,
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
 
         aspectData[0] = aspect;
         aspectData[1] = 0; //time updated
-        device.queue.writeBuffer(aspectBuffer, 0, aspectData);
+        this.device.queue.writeBuffer(this.aspectBuffer, 0, aspectData);
 
         fovInRadians = (90 * Math.PI) / 180;
         proj = Camera.perspective(fovInRadians,aspect,0.1,100);
@@ -386,23 +398,23 @@ class Renderer {
 
         cameraData.set(proj, 0);
         cameraData.set(view, 16);
-        device.queue.writeBuffer(cameraBuffer, 0, cameraData as Float32Array<ArrayBuffer>);
-        if (renderPipeline){
-            bindGroupLayout  = renderPipeline?.getBindGroupLayout(0);
-                if (bindGroupLayout) {
+        this.device.queue.writeBuffer(this.cameraBuffer, 0, cameraData as Float32Array<ArrayBuffer>);
+        if (this.renderPipeline){
+            this.bindGroupLayout  = this.renderPipeline?.getBindGroupLayout(0);
+                if (this.bindGroupLayout) {
             
-            bindGroup = device.createBindGroup({
-                layout: bindGroupLayout,
+            this.bindGroup = this.device.createBindGroup({
+                layout: this.bindGroupLayout,
                 entries:[{
                     binding:0,
                     resource:{
-                        buffer:aspectBuffer
+                        buffer:this.aspectBuffer
                     },
                 },
                 {
                     binding:1,
                     resource:{
-                        buffer:cameraBuffer
+                        buffer:this.cameraBuffer
                     },
                 },
             ],    
@@ -410,35 +422,35 @@ class Renderer {
     }
 }
 
-        computeBindGroupA = device.createBindGroup({
-            layout: computeBindGroupLayout,
+        this.computeBindGroupA = this.device.createBindGroup({
+            layout: this.computeBindGroupLayout,
             entries: [{
                 binding: 0,
-                resource: { buffer: particleBufferA } // No 'visibility' property inside createBindGroup
+                resource: { buffer: this.particleBufferA } // No 'visibility' property inside createBindGroup
             },
             {
                 binding:1,
-                resource: {buffer: particleBufferB }
+                resource: {buffer: this.particleBufferB }
             },
             {
                 binding:2,
-                resource: {buffer:simParamBuffer}
+                resource: {buffer:this.simParamBuffer}
             }
             ],
         });
-        computeBindGroupB = device.createBindGroup({
-            layout: computeBindGroupLayout,
+        this.computeBindGroupB = this.device.createBindGroup({
+            layout: this.computeBindGroupLayout,
             entries: [{
                 binding: 0,
-                resource: { buffer: particleBufferB } // No 'visibility' property inside createBindGroup
+                resource: { buffer: this.particleBufferB } // No 'visibility' property inside createBindGroup
             },
             {
                 binding:1,
-                resource: {buffer: particleBufferA }
+                resource: {buffer: this.particleBufferA }
             },
             {
                 binding:2,
-                resource: {buffer:simParamBuffer}
+                resource: {buffer:this.simParamBuffer}
             }
             ],
         });
@@ -486,16 +498,17 @@ time: ${time.toFixed(1)}s
 `;
 
 
-        if (!device) return;
-        if (!context) return;
-        const didResize = this.resizeCanvas(canvas);
+        if (!this.device) return;
+        if (!this.context) return;
+        const didResize = this.resizeCanvas(this.canvas);
         if (didResize){
-            aspectData[0] = canvas.width / canvas.height;
+            aspectData[0] = this.canvas.width / this.canvas.height;
             fovInRadians = (90 * Math.PI) / 180;
-            proj = Camera.perspective(fovInRadians,aspectData[0],0.0,100);
+            proj = Camera.perspective(fovInRadians,aspectData[0],0.1,100);
         }
+        this.bloom?.resize(this.canvas.width, this.canvas.height);
         aspectData[1] = time;
-        device.queue.writeBuffer(aspectBuffer, 0, aspectData);
+        this.device.queue.writeBuffer(this.aspectBuffer, 0, aspectData);
 const cosPitch = Math.cos(pitch);
 const sinPitch = Math.sin(pitch);
 const cosYaw = Math.cos(yaw);
@@ -538,7 +551,7 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
         let view = Camera.lookAt(cameraEye,cameraTarget,cameraWorldUp);
         cameraData.set(proj, 0);
         cameraData.set(view, 16);
-        device.queue.writeBuffer(cameraBuffer, 0, cameraData as Float32Array<ArrayBuffer>);
+        this.device.queue.writeBuffer(this.cameraBuffer, 0, cameraData as Float32Array<ArrayBuffer>);
 
 
         const totalWorkGroups = Math.ceil(kNumObjects/64);
@@ -547,18 +560,19 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
 
         simParamData[0] = dt;
         simParamDataU32[1] = workGroupX * 64;
-        device.queue.writeBuffer(simParamBuffer, 0, simParamData);
+        simParamData[2] = time;
+        this.device.queue.writeBuffer(this.simParamBuffer, 0, simParamData);
         //unifrom for some small data
-        const commandEncoder = device.createCommandEncoder();
+        const commandEncoder = this.device.createCommandEncoder();
         
-        let colorTexture = context.getCurrentTexture();
+        let colorTexture = this.context.getCurrentTexture();
         let colorTextureView = colorTexture.createView();
 
         let colorAttachment: GPURenderPassColorAttachment = {
             clearValue: {r:0,g:0,b:0,a:1},
             loadOp: 'clear',
             storeOp: 'store',
-            view: colorTextureView
+            view: this.bloom!.hdrView!
         };
         const renderPassDesc = {
             colorAttachments:[colorAttachment]
@@ -568,30 +582,31 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
         const isEven = (num: number) => num % 2 === 0;
         const frameIsEven = isEven(frameCount);
         const activeComputeBindGroup = (frameIsEven)
-            ? computeBindGroupA : computeBindGroupB;
+            ? this.computeBindGroupA : this.computeBindGroupB;
 
-        const renderBuffer = (frameIsEven) ? particleBufferB : particleBufferA;
+        const renderBuffer = (frameIsEven) ? this.particleBufferA : this.particleBufferB; // draw what compute just wrote
         
 // In frame(), add:
         // render pass 
 
         const computePass = commandEncoder.beginComputePass();
-        computePass.setPipeline(computePipeline);
+        computePass.setPipeline(this.computePipeline);
         computePass.setBindGroup(0, activeComputeBindGroup)
         computePass.dispatchWorkgroups(workGroupX, workGroupY, 1);
         computePass.end();
-        if (!renderPipeline) return;
+        if (!this.renderPipeline) return;
         const passEncoder = commandEncoder.beginRenderPass(renderPassDesc);
-        passEncoder.setBindGroup(0, bindGroup);
-        passEncoder.setViewport(0, 0, canvas.width,canvas.height,0,0); //idk
+        passEncoder.setBindGroup(0, this.bindGroup);
+        passEncoder.setViewport(0, 0, this.canvas.width,this.canvas.height,0,0); //idk
 
-        passEncoder.setPipeline(renderPipeline);
+        passEncoder.setPipeline(this.renderPipeline);
 
-        passEncoder.setVertexBuffer(0, vertexBuffer);
+        passEncoder.setVertexBuffer(0, this.vertexBuffer);
         passEncoder.setVertexBuffer(1,renderBuffer);
         passEncoder.draw(vertices.length /2, kNumObjects);
         passEncoder.end();
-        device.queue.submit([commandEncoder.finish()]);
+        this.bloom!.render(commandEncoder, colorTextureView);
+        this.device.queue.submit([commandEncoder.finish()]);
         requestAnimationFrame(this.frame);
     }
 }
