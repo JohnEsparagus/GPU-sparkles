@@ -11,6 +11,7 @@ const infoElem = document.querySelector('#info');
 const simParamData = new Float32Array(4);
 const simParamDataU32 = new Uint32Array(simParamData.buffer);
 const aspectData = new Float32Array(4);
+aspectData[2] = 1; // particle size multiplier, set by the size slider
 let cameraData = new Float32Array(32);
         let fovInRadians : number;
         let proj : Float32Array;
@@ -40,6 +41,13 @@ const countLabel = document.querySelector('#countLabel') as HTMLElement;
 countSlider.addEventListener('input', () => {
     kNumObjects = Math.round(10 ** Number(countSlider.value)); // log scale: 1,000 .. 1,000,000
     countLabel.textContent = kNumObjects.toLocaleString();
+});
+
+const sizeSlider = document.querySelector('#size') as HTMLInputElement;
+const sizeLabel = document.querySelector('#sizeLabel') as HTMLElement;
+sizeSlider.addEventListener('input', () => {
+    aspectData[2] = 10 ** Number(sizeSlider.value); // log scale: 0.03x .. 3x, uploaded every frame with time
+    sizeLabel.textContent = aspectData[2].toFixed(2) + 'x';
 });
 let particleData : Float32Array<ArrayBuffer>;
 

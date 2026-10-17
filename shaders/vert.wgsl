@@ -19,6 +19,7 @@ struct Vertex {
 struct Uniforms{
     aspect: f32,
     time: f32,
+    size: f32, // size slider multiplier
 };
 
 struct Camera{
@@ -46,7 +47,7 @@ fn vert_main(vert:Vertex) -> VertexOut{
     let along   = select(vec2f(0.0, 1.0), velView / speed, speed > 0.0001);
     let across  = vec2f(-along.y, along.x);
     let stretch = min(1.0 + speed * 0.6, 4.0);
-    let offset  = (across * vert.quadPos.x + along * vert.quadPos.y * stretch) * vert.scale;
+    let offset  = (across * vert.quadPos.x + along * vert.quadPos.y * stretch) * vert.scale * frameUniform.size;
     viewspace = vec4(viewspace.xy + offset, viewspace.z, viewspace.w);
     
     output.position = camera.proj * viewspace;
