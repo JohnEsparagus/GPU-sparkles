@@ -12,6 +12,7 @@ const simParamData = new Float32Array(4);
 const simParamDataU32 = new Uint32Array(simParamData.buffer);
 const aspectData = new Float32Array(4);
 aspectData[2] = 1; // particle size multiplier, set by the size slider
+aspectData[3] = 1; // black hole scale, set by the scale slider
 let cameraData = new Float32Array(32);
         let fovInRadians : number;
         let proj : Float32Array;
@@ -34,12 +35,12 @@ const  vertices = new Float32Array([
 
 let scale = 0.1;
 let kNumObjects = 2000;
-const MAX_PARTICLES = 1_000_000; // buffers are sized for this once, the slider picks how many are used
+const MAX_PARTICLES = 10_000_000; // buffers are sized for this once, the slider picks how many are used
 
 const countSlider = document.querySelector('#count') as HTMLInputElement;
 const countLabel = document.querySelector('#countLabel') as HTMLElement;
 countSlider.addEventListener('input', () => {
-    kNumObjects = Math.round(10 ** Number(countSlider.value)); // log scale: 1,000 .. 1,000,000
+    kNumObjects = Math.round(10 ** Number(countSlider.value)); // log scale: 1,000 .. 10,000,000
     countLabel.textContent = kNumObjects.toLocaleString();
 });
 
@@ -48,6 +49,13 @@ const sizeLabel = document.querySelector('#sizeLabel') as HTMLElement;
 sizeSlider.addEventListener('input', () => {
     aspectData[2] = 10 ** Number(sizeSlider.value); // log scale: 0.03x .. 3x, uploaded every frame with time
     sizeLabel.textContent = aspectData[2].toFixed(2) + 'x';
+});
+
+const scaleSlider = document.querySelector('#scale') as HTMLInputElement;
+const scaleLabel = document.querySelector('#scaleLabel') as HTMLElement;
+scaleSlider.addEventListener('input', () => {
+    aspectData[3] = 10 ** Number(scaleSlider.value); // log scale: 0.25x .. 4x, only changes how big it's drawn
+    scaleLabel.textContent = aspectData[3].toFixed(2) + 'x';
 });
 let particleData : Float32Array<ArrayBuffer>;
 

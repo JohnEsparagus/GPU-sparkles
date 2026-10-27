@@ -20,6 +20,7 @@ struct Uniforms{
     aspect: f32,
     time: f32,
     size: f32, // size slider multiplier
+    world_scale: f32, // black hole scale slider, physics is untouched
 };
 
 struct Camera{
@@ -40,9 +41,9 @@ fn vert_main(vert:Vertex) -> VertexOut{
     var output : VertexOut;
     let scale = frameUniform.aspect;
 //now camera is [0] for 
-    var viewspace = camera.view * vec4f(vert.particlePos.xyz, 1.0);
+    var viewspace = camera.view * vec4f(vert.particlePos.xyz * frameUniform.world_scale, 1.0);
     // motion streaks: stretch the quad along the particle's on-screen velocity
-    let velView = (camera.view * vec4f(vert.velocity.xyz, 0.0)).xy;
+    let velView = (camera.view * vec4f(vert.velocity.xyz * frameUniform.world_scale, 0.0)).xy;
     let speed   = length(velView);
     let along   = select(vec2f(0.0, 1.0), velView / speed, speed > 0.0001);
     let across  = vec2f(-along.y, along.x);
