@@ -2,13 +2,15 @@ import * as Tools from "./tools";
 import * as Camera from "./camera";
 import { Bloom, HDR_FORMAT } from "./bloom";
 import { mat4 } from 'wgpu-matrix';
+import { N_SAMPLES, shapeFromEmoji, shapeFromText, shapeFromImage } from "./shapes";
+import { loadSemantic, search, animFor, ANIM_IDLE } from "./semantic";
 import computeShaderCode from '/shaders/compute.wgsl?raw';
 import vertexShaderCode from '/shaders/vert.wgsl?raw';
 
 const INITIAL_LIFE = 2;
 
 const infoElem = document.querySelector('#info');
-const simParamData = new Float32Array(4);
+const simParamData = new Float32Array(8); // dt, grid_width, time, morph, shape_age, slot_count, anim_mode, pad
 const simParamDataU32 = new Uint32Array(simParamData.buffer);
 const aspectData = new Float32Array(4);
 aspectData[2] = 1; // particle size multiplier, set by the size slider
@@ -68,7 +70,9 @@ let pitch: number = 0;
 const sensitivity: number = 0.002;
     const keysPressed: Record<string, boolean> = {};
 
+const isTyping = (e: KeyboardEvent) => e.target instanceof HTMLInputElement && e.target.type === 'text';
 window.addEventListener('keydown', (e) => {
+    if (isTyping(e)) return; // let the prompt box have its keys
                     keysPressed[e.key.toLowerCase()] = true;
     e.preventDefault(); // Prevent page scrolling with arrow keys
 });
@@ -80,6 +84,13 @@ let cameraEye: [number, number, number] = [0, 0, 3];
 let cameraTarget: [number, number, number] = [0, 0, 0];
 const cameraWorldUp: [number, number, number] = [0, 1, 0];
 const cameraSpeed = 2.5;
+
+// ---- drone swarm state ----
+let morphTarget = 0;   // 0 = black hole, 1 = swarm holding a shape
+let morph = 0;         // eased towards morphTarget every frame
+let shapeStart = 0;    // when the current shape was uploaded (seconds)
+let animMode = ANIM_IDLE;
+let pendingSlots: Float32Array | null = null; // uploaded at the start of the next frame
 
 class Renderer { 
 
@@ -94,6 +105,7 @@ class Renderer {
     private particleVertexLayout : GPUVertexBufferLayout | undefined;
     private adapter :GPUAdapter | null | undefined;
     private simParamBuffer: GPUBuffer | undefined;
+    private slotBuffer: GPUBuffer | undefined;
     private aspectBuffer: GPUBuffer | undefined ;
     private cameraBuffer: GPUBuffer | undefined;
     private bindGroup: GPUBindGroup | null | undefined;
@@ -180,6 +192,7 @@ class Renderer {
         const keysPressed: Record<string, boolean> = {};
 
             window.addEventListener('keydown', (e) => {
+                if (isTyping(e)) return;
                 keysPressed[e.key.toLowerCase()] = true;
             });
 
@@ -252,8 +265,13 @@ class Renderer {
        ],
        } 
         
+        this.slotBuffer = this.device.createBuffer({
+            size: N_SAMPLES * 32, // vec4 position + vec4 colour per slot
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+
         this.simParamBuffer = this.device.createBuffer({
-            size:16,
+            size:32,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM
         });
 
@@ -282,6 +300,11 @@ class Renderer {
                 binding:2,
                 visibility: GPUShaderStage.COMPUTE,
                 buffer: {type:"uniform"},
+            },
+            {
+                binding:3,
+                visibility: GPUShaderStage.COMPUTE,
+                buffer: {type:"read-only-storage"},
             },
         ],
         });
@@ -451,6 +474,10 @@ class Renderer {
             {
                 binding:2,
                 resource: {buffer:this.simParamBuffer}
+            },
+            {
+                binding:3,
+                resource: {buffer:this.slotBuffer!}
             }
             ],
         });
@@ -467,6 +494,10 @@ class Renderer {
             {
                 binding:2,
                 resource: {buffer:this.simParamBuffer}
+            },
+            {
+                binding:3,
+                resource: {buffer:this.slotBuffer!}
             }
             ],
         });
@@ -574,9 +605,20 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
         const workGroupX = Tools.nextPowerOfTwo(Math.sqrt(totalWorkGroups));
         const workGroupY = Math.ceil(totalWorkGroups / workGroupX);
 
+        if (pendingSlots) {
+            this.device.queue.writeBuffer(this.slotBuffer!, 0, pendingSlots as Float32Array<ArrayBuffer>);
+            pendingSlots = null;
+            shapeStart = time;
+        }
+        morph += (morphTarget - morph) * Math.min(1, dt * 2.5);
+
         simParamData[0] = dt;
         simParamDataU32[1] = workGroupX * 64;
         simParamData[2] = time;
+        simParamData[3] = morph;
+        simParamData[4] = time - shapeStart;
+        simParamDataU32[5] = N_SAMPLES;
+        simParamDataU32[6] = animMode;
         this.device.queue.writeBuffer(this.simParamBuffer, 0, simParamData);
         //unifrom for some small data
         const commandEncoder = this.device.createCommandEncoder();
@@ -628,3 +670,60 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
 }
 const renderer = new Renderer();
 renderer.init();
+
+// ---- prompt box: type a word, the swarm becomes it ----
+const promptBox = document.querySelector('#prompt') as HTMLInputElement;
+const statusElem = document.querySelector('#status') as HTMLElement;
+const MATCH_THRESHOLD = 0.5; // below this the word isn't confidently any emoji, so we spell it out instead
+
+let currentShape = '';
+function showShape(key: string, makeSlots: () => Float32Array, anim: number) {
+    morphTarget = 1;
+    if (key === currentShape) return; // same match as before: leave the swarm where it is
+    currentShape = key;
+    pendingSlots = makeSlots();
+    animMode = anim;
+}
+
+let semanticReady = false;
+let requestId = 0;
+let debounceTimer: number | undefined;
+
+async function onPromptChanged() {
+    const text = promptBox.value.trim();
+    const id = ++requestId;
+    if (!text) { morphTarget = 0; currentShape = ''; statusElem.textContent = ''; return; }
+    if (!semanticReady) { showShape('text:' + text, () => shapeFromText(text), ANIM_IDLE); return; }
+
+    const { top } = await search(text);
+    if (id !== requestId) return; // you typed more while we were searching, a newer result is coming
+
+    const best = top[0];
+    statusElem.innerHTML = top.map((m, k) =>
+        `<span class="${k === 0 && m.score >= MATCH_THRESHOLD ? 'win' : ''}">${m.emoji} ${m.name} <b>${m.score.toFixed(2)}</b></span>`
+    ).join('');
+    if (best.score >= MATCH_THRESHOLD) showShape('emoji:' + best.emoji, () => shapeFromEmoji(best.emoji), animFor(best.emoji));
+    else showShape('text:' + text, () => shapeFromText(text), ANIM_IDLE);
+}
+
+promptBox.addEventListener('input', () => {
+    clearTimeout(debounceTimer);
+    debounceTimer = window.setTimeout(onPromptChanged, 120);
+});
+
+loadSemantic(s => { statusElem.textContent = s; })
+    .then(() => { semanticReady = true; if (promptBox.value.trim()) onPromptChanged(); })
+    .catch(err => { console.error(err); statusElem.textContent = 'AI model failed to load, spelling words out instead'; });
+
+// drop an image anywhere: the swarm becomes it
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', async e => {
+    e.preventDefault();
+    const file = e.dataTransfer?.files[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    requestId++;
+    promptBox.value = '';
+    statusElem.textContent = `🖼️ ${file.name}`;
+    const slots = await shapeFromImage(file);
+    showShape('image:' + file.name + Date.now(), () => slots, ANIM_IDLE);
+});

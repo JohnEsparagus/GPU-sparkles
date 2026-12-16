@@ -33,6 +33,32 @@
   color: white;
   font-family: monospace;
 }
+      #swarm {
+  position: absolute;
+  bottom: 2em;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(32em, 90vw);
+  font-family: monospace;
+  color: #cfe8ff;
+  text-align: center;
+}
+      #prompt {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.7em 1em;
+  font: 1.2em monospace;
+  color: white;
+  background: rgba(10, 14, 30, 0.75);
+  border: 1px solid rgba(140, 190, 255, 0.35);
+  border-radius: 999px;
+  outline: none;
+  text-align: center;
+}
+      #prompt:focus { border-color: rgba(160, 210, 255, 0.9); box-shadow: 0 0 18px rgba(120, 180, 255, 0.35); }
+      #status { margin-top: 0.6em; min-height: 1.4em; font-size: 0.85em; opacity: 0.8; }
+      #status span { margin: 0 0.6em; opacity: 0.55; }
+      #status span.win { opacity: 1; color: #fff; }
     </style>
   </head>
   <body>
@@ -45,6 +71,10 @@
       black hole scale: <span id="scaleLabel">1.00x</span><br>
       <input id="scale" type="range" min="-0.6" max="0.6" step="0.01" value="0">
     </label>
+    <div id="swarm">
+      <input id="prompt" type="text" placeholder="type anything… butterfly, rocket, ghost" autocomplete="off" spellcheck="false">
+      <div id="status"></div>
+    </div>
     <script type="module" src = "/src/main.ts"></script>
         
   </body>

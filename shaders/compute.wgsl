@@ -11,14 +11,26 @@ struct Particle {
 }
 
 struct Params {
-    dt:         f32,
-    grid_width: u32,
-    time:       f32,
+    dt:          f32,
+    grid_width:  u32,
+    time:        f32,
+    morph:       f32, // 0 = black hole, 1 = drone swarm holding a shape
+    shape_age:   f32, // seconds since the current shape was uploaded
+    slot_count:  u32,
+    anim_mode:   u32, // 0 hover, 1 wing flap, 2 swim
+    _pad:        f32,
+}
+
+// one target point of the current shape, written by shapes.ts
+struct Slot {
+    position: vec4<f32>,
+    color:    vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> output_particles: array<Particle>;//another one
 @group(0) @binding(1) var<storage, read_write> input_particles: array<Particle>;
 @group(0) @binding(2) var<uniform> params: Params;//////////////..''.'.'/??????????????'[];/
+@group(0) @binding(3) var<storage, read> slots: array<Slot>;
 
 fn noise(n: u32)->u32{
     var h = n * 747796405u + 2891336453u;
@@ -62,6 +74,27 @@ fn potential(p: vec3f) -> vec3f {
 }
 
 // curl of the potential -> divergence-free flow, so particles swirl instead of clumping
+// where a slot should be right now: the shape's points, moved by its dance
+fn animate_slot(home: vec3f, t: f32) -> vec3f {
+    var q = home;
+    if (params.anim_mode == 1u) {
+        // wing flap: each half of the shape hinges around the vertical centre line
+        let a = sin(t * 6.0) * 0.75;
+        q = vec3f(q.x * cos(a), q.y, q.z + abs(q.x) * sin(a));
+    } else if (params.anim_mode == 2u) {
+        // swim: a wave travels from head to tail, bigger towards the back
+        let amp = 0.12 * (0.4 + abs(q.x));
+        q.y += sin(q.x * 4.0 - t * 5.0) * amp * 0.5;
+        q.z += sin(q.x * 4.0 - t * 5.0 + 1.5) * amp;
+    } else {
+        // hover: a slow breathing bob, like a drone show holding a picture in the sky
+        q.y += sin(t * 1.4 + q.x * 2.0) * 0.04;
+    }
+    // slow sway so the depth shows
+    let yaw = sin(t * 0.35) * 0.35;
+    return vec3f(q.x * cos(yaw) + q.z * sin(yaw), q.y, -q.x * sin(yaw) + q.z * cos(yaw));
+}
+
 fn curl_noise(p: vec3f) -> vec3f {
     let e = 0.01;
     let dx = potential(p + vec3f(e, 0.0, 0.0)) - potential(p - vec3f(e, 0.0, 0.0));
@@ -104,14 +137,39 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let turb = curl_noise(pos3 * 1.5 + vec3f(0.0, 0.0, params.time * 0.15)) * 0.12;
 
     let targetVelocity = gravity + orbit + disk_squeeze + turb;
+    let holeVelocity = mix(p.velocity.xyz, targetVelocity, vec3f(0.06));
 
-    p.velocity = vec4f(mix(p.velocity.xyz, targetVelocity, vec3f(0.06)),p.velocity.w);
+    // ---- drone swarm ----
+    // every particle owns one slot of the shape. The hash keeps the pick the same between shapes,
+    // and slots are sorted by angle, so a drone keeps its direction from the centre when the shape changes
+    let slot_id = noise(i * 2654435761u + 1u) % max(params.slot_count, 1u);
+    let slot = slots[slot_id];
+    // drones sharing a slot (more particles than slots) spread out a little instead of stacking
+    let h1 = f32(noise(i ^ 0x9e3779b9u)) / f32(0xffffffffu);
+    let h2 = f32(noise(i ^ 0x7f4a7c15u)) / f32(0xffffffffu);
+    let h3 = f32(noise(i ^ 0x85ebca6bu)) / f32(0xffffffffu);
+    let spread = (vec3f(h1, h2, h3) - 0.5) * 0.015;
+    let home = animate_slot(slot.position.xyz + spread, params.time);
+
+    // staggered launch: each drone waits its turn (0 to 1.2 s), then speeds up. Waiting drones hover in place.
+    let delay = h1 * 1.2;
+    let launch = smoothstep(delay, delay + 0.5, params.shape_age);
+    let max_speed = mix(0.08, 2.5, launch);
+
+    // "arrive" steering: full speed when far away, slowing down to land exactly on the slot
+    let to_home = home - pos3;
+    let dist = length(to_home);
+    let desired = to_home / max(dist, 1e-5) * min(max_speed, dist * 4.0);
+    let droneVelocity = mix(p.velocity.xyz, desired, 0.12) + turb * 0.05 * (1.0 - launch);
+
+    let m = clamp(params.morph, 0.0, 1.0);
+    p.velocity = vec4f(mix(holeVelocity, droneVelocity, m), p.velocity.w);
 
     p.position += p.velocity * params.dt;
-    p.life     -= params.dt;
+    p.life     -= params.dt * (1.0 - m); // drones holding a shape don't age
 
-    // consumed by event horizon OR lifetime expired → respawn at outer ring
-    if (p.life <= 0.0 || r < 0.066) { //life is NOT 0 anymoreee
+    // consumed by event horizon OR lifetime expired → respawn at outer ring (only while it's a black hole)
+    if (m < 0.5 && (p.life <= 0.0 || r < 0.066)) { //life is NOT 0 anymoreee
         let spawn_r     = 1.2 + float_n2 * 0.4;
         let spawn_angle = float_n * 6.2831853;
 p.position = vec4f(cos(spawn_angle), sin(spawn_angle), (float_n3 - 0.5) * 0.1, 0) * spawn_r;
@@ -122,11 +180,15 @@ p.position = vec4f(cos(spawn_angle), sin(spawn_angle), (float_n3 - 0.5) * 0.1, 0
     // heat gradient: dim blue-purple edge → orange mid → hot white core
     let t  = clamp(1.0 - (r / 1.4), 0.0, 1.0);
     let t2 = t * t;
-    p.color = mix(
+    let holeColor = mix(
         mix(vec4f(0.1, 0.1, 0.4, 0.2), vec4f(0.9, 0.4, 0.05, 0.6), t),
         vec4f(1.0, 0.95, 0.7, 1.0),
         t2
     );
+    // drones take their slot's colour, and glow brighter while in flight
+    let flying = clamp(length(p.velocity.xyz) * 0.6, 0.0, 1.0);
+    let droneColor = vec4f(slot.color.rgb * (0.9 + flying * 0.8), 0.55 + flying * 0.3);
+    p.color = mix(holeColor, droneColor, m);
     output_particles[i] = p;
 
 } // made this with ai btw
