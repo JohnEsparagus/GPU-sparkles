@@ -1,0 +1,40 @@
+{
+  "base": "https://huggingface.co/gizza-ai/sd-turbo-web/resolve/d2df2e40f2251622ec60053b0e9bfa8c64b7f14d/",
+  "files": [
+    {
+      "path": "tokenizer/tokenizer.json",
+      "bytes": 3642207,
+      "sha256": "c748fe6027dff0040fbabedc43f4a20724fefa53cce66860e27618f24990622f"
+    },
+    {
+      "path": "nof16q8/text_encoder/model.onnx",
+      "bytes": 314756,
+      "sha256": "a7711c0dd2bea1b6d4a692e58fee6eb9fb134cdc1f4a5b244848becac2d64fa3"
+    },
+    {
+      "path": "nof16q8/text_encoder/model.onnx.data",
+      "bytes": 538550272,
+      "sha256": "479211aa59cb40d175585854c1605bb3dd723764d6136224fe473f27f5d39484"
+    },
+    {
+      "path": "nof16q8/unet/model.onnx",
+      "bytes": 831774,
+      "sha256": "f9d7fa77f96975055ca00ab5b4ea93b302c8825bc10541a50fc8a8bac12cda1a"
+    },
+    {
+      "path": "nof16q8/unet/model.onnx.data",
+      "bytes": 993792000,
+      "sha256": "9a94a200217b9c94fe295e71d3745ca3200caf259485281fe376d35f5bddb5c7"
+    },
+    {
+      "path": "nof16q8/vae_decoder/model.onnx",
+      "bytes": 120149,
+      "sha256": "055516a19063178596e7e392910a525c21074ff8d58613fc412e8c7a0062d5e6"
+    },
+    {
+      "path": "nof16q8/vae_decoder/model.onnx.data",
+      "bytes": 197950976,
+      "sha256": "493beb1d47323196c04141aa4a19f91d646f8686a5f067bbb74ee80d158a9f33"
+    }
+  ]
+}
