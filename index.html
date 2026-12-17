@@ -57,6 +57,12 @@
 }
       #prompt:focus { border-color: rgba(160, 210, 255, 0.9); box-shadow: 0 0 18px rgba(120, 180, 255, 0.35); }
       #status { margin-top: 0.6em; min-height: 1.4em; font-size: 0.85em; opacity: 0.8; }
+      #credit { font-size: 0.7em; color: #cfe8ff; opacity: 0.5; }
+      #generation { margin-bottom: 0.75em; line-height: 1.7; }
+      #generation a, #generation button { color: #cfe8ff; }
+      #generation button { font: inherit; background: #121f34; border: 1px solid #496185; border-radius: 1em; padding: 0.2em 0.8em; }
+      #generation button:disabled { opacity: 0.45; }
+      #generationStatus { font-size: 0.88em; }
       #status span { margin: 0 0.6em; opacity: 0.55; }
       #status span.win { opacity: 1; color: #fff; }
     </style>
@@ -65,15 +71,25 @@
     <canvas id = container> </canvas>
     <pre id="info"></pre>
     <label id="knob">particles: <span id="countLabel">2,000</span><br>
-      <input id="count" type="range" min="3" max="7" step="0.01" value="3.3"><br>
+      <input id="count" disabled type="range" min="3" max="7" step="0.01" value="3.3"><br>
+      spread: <span id="spreadLabel">1.00?</span><br>
+      <input id="spread" aria-label="Particle spread" type="range" min="0" max="4" step="0.05" value="1"><br>
       particle size: <span id="sizeLabel">1.00x</span><br>
       <input id="size" type="range" min="-1.5" max="0.5" step="0.01" value="0"><br>
       black hole scale: <span id="scaleLabel">1.00x</span><br>
-      <input id="scale" type="range" min="-0.6" max="0.6" step="0.01" value="0">
+      <input id="scale" type="range" min="-0.6" max="1.0" step="0.01" value="0"><br>
+      <input id="depth" type="checkbox" checked> 3D depth: <span id="depthLabel">checking GPU…</span>
     </label>
     <div id="swarm">
+      <div id="generation">
+        <label><input id="turbo" type="checkbox"> SD-Turbo · 1.6 GiB first download</label>
+        <button id="regenerate" type="button" hidden>Generate again</button>
+        <div id="generationStatus" role="status"></div>
+        <a id="stability" href="https://huggingface.co/gizza-ai/sd-turbo-web" target="_blank" rel="noopener" hidden>Powered by Stability AI</a>
+      </div>
       <input id="prompt" type="text" placeholder="type anything… butterfly, rocket, ghost" autocomplete="off" spellcheck="false">
-      <div id="status"></div>
+      <div id="status" role="status" aria-live="polite"></div>
+      <a id="credit" target="_blank" rel="noopener noreferrer" hidden></a>
     </div>
     <script type="module" src = "/src/main.ts"></script>
         

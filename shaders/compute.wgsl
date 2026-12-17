@@ -18,7 +18,7 @@ struct Params {
     shape_age:   f32, // seconds since the current shape was uploaded
     slot_count:  u32,
     anim_mode:   u32, // 0 hover, 1 wing flap, 2 swim
-    _pad:        f32,
+    spread:      f32,
 }
 
 // one target point of the current shape, written by shapes.ts
@@ -109,6 +109,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (i >= arrayLength(&input_particles)) { return; }
 
     var p = input_particles[i];
+    // Fresh WebGPU buffers are zeroed. Seed only newly activated particles.
+    if (p.scale.x == 0.0) {
+        let seedPos = vec3f(f32(noise(i)), f32(noise(i ^ 0x12345u)), f32(noise(i ^ 0xabcdau)));
+        p.position = vec4f(seedPos / 2147483648.0 - 1.0, 0.0);
+        p.scale = vec2f(0.1);
+        p.life = f32(noise(i ^ 0xbcdefu)) / 2147483648.0;
+    }
     // noise first — needed for respawn below
     let seed    = bitcast<u32>(p.position.x) ^ bitcast<u32>(p.position.y) ^ i;
     let int_n   = noise(seed);
@@ -142,13 +149,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // ---- drone swarm ----
     // every particle owns one slot of the shape. The hash keeps the pick the same between shapes,
     // and slots are sorted by angle, so a drone keeps its direction from the centre when the shape changes
-    let slot_id = noise(i * 2654435761u + 1u) % max(params.slot_count, 1u);
+    let slot_id = (i * 40503u + 1u) % max(params.slot_count, 1u);
     let slot = slots[slot_id];
     // drones sharing a slot (more particles than slots) spread out a little instead of stacking
     let h1 = f32(noise(i ^ 0x9e3779b9u)) / f32(0xffffffffu);
     let h2 = f32(noise(i ^ 0x7f4a7c15u)) / f32(0xffffffffu);
     let h3 = f32(noise(i ^ 0x85ebca6bu)) / f32(0xffffffffu);
-    let spread = (vec3f(h1, h2, h3) - 0.5) * 0.015;
+    // Stable Gaussian offsets feather the edges of each cluster in every direction.
+    let h4 = f32(noise(i ^ 0xd1b54a35u)) / f32(0xffffffffu);
+    let radius = sqrt(-2.0 * log(max(h2, 0.000001)));
+    let angle = h3 * 6.2831853;
+    let zOffset = sqrt(-2.0 * log(max(h4, 0.000001))) * cos(h1 * 6.2831853);
+    let spread = vec3f(radius * cos(angle), radius * sin(angle), zOffset) * (0.011 * params.spread);
     let home = animate_slot(slot.position.xyz + spread, params.time);
 
     // staggered launch: each drone waits its turn (0 to 1.2 s), then speeds up. Waiting drones hover in place.

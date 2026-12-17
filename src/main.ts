@@ -2,15 +2,16 @@ import * as Tools from "./tools";
 import * as Camera from "./camera";
 import { Bloom, HDR_FORMAT } from "./bloom";
 import { mat4 } from 'wgpu-matrix';
-import { N_SAMPLES, shapeFromEmoji, shapeFromText, shapeFromImage } from "./shapes";
-import { loadSemantic, search, animFor, ANIM_IDLE } from "./semantic";
+import { N_SAMPLES, shapeFromEmoji, shapeFromSvg, shapeFromText, shapeFromImage, shapeFromGeneration, withDepth, type Shape } from "./shapes";
+import { loadDepth, estimateDepth } from "./depth";
+import { loadSemantic, loadPictures, pictureSvg, search, ANIM_IDLE, type ArtSet } from "./semantic";
 import computeShaderCode from '/shaders/compute.wgsl?raw';
 import vertexShaderCode from '/shaders/vert.wgsl?raw';
 
-const INITIAL_LIFE = 2;
+const particleStride = 80;
 
 const infoElem = document.querySelector('#info');
-const simParamData = new Float32Array(8); // dt, grid_width, time, morph, shape_age, slot_count, anim_mode, pad
+const simParamData = new Float32Array(8); // dt, grid_width, time, morph, shape_age, slot_count, anim_mode, spread
 const simParamDataU32 = new Uint32Array(simParamData.buffer);
 const aspectData = new Float32Array(4);
 aspectData[2] = 1; // particle size multiplier, set by the size slider
@@ -35,15 +36,17 @@ const  vertices = new Float32Array([
     ]);
 
 
-let scale = 0.1;
+
 let kNumObjects = 2000;
-const MAX_PARTICLES = 10_000_000; // buffers are sized for this once, the slider picks how many are used
+let maxParticles = 10_000_000;
+let automaticQuality = true;
 
 const countSlider = document.querySelector('#count') as HTMLInputElement;
 const countLabel = document.querySelector('#countLabel') as HTMLElement;
-countSlider.addEventListener('input', () => {
-    kNumObjects = Math.round(10 ** Number(countSlider.value)); // log scale: 1,000 .. 10,000,000
-    countLabel.textContent = kNumObjects.toLocaleString();
+const spreadSlider = document.querySelector<HTMLInputElement>('#spread')!;
+const spreadLabel = document.querySelector<HTMLElement>('#spreadLabel')!;
+spreadSlider.addEventListener('input', () => {
+    spreadLabel.textContent = Number(spreadSlider.value).toFixed(2) + '?';
 });
 
 const sizeSlider = document.querySelector('#size') as HTMLInputElement;
@@ -59,7 +62,7 @@ scaleSlider.addEventListener('input', () => {
     aspectData[3] = 10 ** Number(scaleSlider.value); // log scale: 0.25x .. 4x, only changes how big it's drawn
     scaleLabel.textContent = aspectData[3].toFixed(2) + 'x';
 });
-let particleData : Float32Array<ArrayBuffer>;
+
 
 
 
@@ -70,7 +73,7 @@ let pitch: number = 0;
 const sensitivity: number = 0.002;
     const keysPressed: Record<string, boolean> = {};
 
-const isTyping = (e: KeyboardEvent) => e.target instanceof HTMLInputElement && e.target.type === 'text';
+const isTyping = (e: KeyboardEvent) => e.target instanceof HTMLElement && Boolean(e.target.closest('input, select, button, a'));
 window.addEventListener('keydown', (e) => {
     if (isTyping(e)) return; // let the prompt box have its keys
                     keysPressed[e.key.toLowerCase()] = true;
@@ -91,6 +94,7 @@ let morph = 0;         // eased towards morphTarget every frame
 let shapeStart = 0;    // when the current shape was uploaded (seconds)
 let animMode = ANIM_IDLE;
 let pendingSlots: Float32Array | null = null; // uploaded at the start of the next frame
+let restartLaunch = false; // new shape: drones take off in waves again. Depth update: they just glide in z
 
 class Renderer { 
 
@@ -129,6 +133,7 @@ class Renderer {
         await this.initPipelines();
         this.bloom = new Bloom(this.device!, navigator.gpu.getPreferredCanvasFormat());
         this.initBindGroups();
+        countSlider.disabled = false;
         this.initListenerSetup();
         requestAnimationFrame(this.frame);
     }
@@ -170,14 +175,18 @@ class Renderer {
         if (!this.adapter) {
             throw new Error("Failed  to get adapter to GPU");
         }
+        const limit = Math.min(maxParticles * particleStride, this.adapter.limits.maxBufferSize,
+            this.adapter.limits.maxStorageBufferBindingSize);
         this.device = await this.adapter.requestDevice({
-            requiredLimits:{
-                maxBufferSize: 1073741824,
-                maxStorageBufferBindingSize: 1073741824,                
-                //maxBufferSize: 2147483648,
-                //maxStorageBufferBindingSize: 2147483644,
-            }
+            requiredLimits: { maxBufferSize: limit, maxStorageBufferBindingSize: limit },
         });
+        maxParticles = Math.min(maxParticles, Math.floor(Math.min(
+            this.device.limits.maxBufferSize, this.device.limits.maxStorageBufferBindingSize,
+        ) / particleStride));
+        countSlider.max = String(Math.log10(maxParticles));
+        kNumObjects = Math.min(16000, maxParticles);
+        countSlider.value = String(Math.log10(kNumObjects));
+        countLabel.textContent = kNumObjects.toLocaleString();
         
         if (!this.device){
             throw new Error("Failed to request device from adapter");
@@ -200,42 +209,64 @@ class Renderer {
                 keysPressed[e.key.toLowerCase()] = false;
             });
     }
-    initBuffers() {
-        
-        const particleStride = 80; //2 * 4, 2*4, 4*4 + 4 + 4 pos scale col life pad
-        particleData = new Float32Array(MAX_PARTICLES*(particleStride/4));
+    private capacity = 65536;
 
-        for (let i = 0; i < MAX_PARTICLES; i++) {
-            const offset = i * (particleStride/4);
-            particleData.set([
-                Math.random()*2 - 1,Math.random()*2 - 1,Math.random()*2 - 1,0,
-                0.0,0.0,0.0,0.0,
-                Math.random(), Math.random(),Math.random(),1.0,
+    private particleBuffer(count: number) {
+        return this.device!.createBuffer({
+            size: count * particleStride,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX |
+                GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+    }
 
-                scale,scale,
-
-                INITIAL_LIFE*Math.random(),
-                0.0,
-                0.0,0.0,0.0,0.0,
-            ], offset);
+    private async growParticles(count: number) {
+        const device = this.device!;
+        const capacity = Math.min(maxParticles, Tools.nextPowerOfTwo(count));
+        device.pushErrorScope('out-of-memory');
+        const nextA = this.particleBuffer(capacity);
+        const nextB = this.particleBuffer(capacity);
+        const failure = await device.popErrorScope();
+        if (failure) {
+            nextA.destroy();
+            nextB.destroy();
+            countSlider.value = String(Math.log10(kNumObjects));
+            countLabel.textContent = kNumObjects.toLocaleString() + ' (GPU memory limit)';
+            return false;
         }
-        
+        const previousA = this.particleBufferA!;
+        const previousB = this.particleBufferB!;
+        const encoder = device.createCommandEncoder();
+        encoder.copyBufferToBuffer(previousA, 0, nextA, 0, previousA.size);
+        encoder.copyBufferToBuffer(previousB, 0, nextB, 0, previousB.size);
+        device.queue.submit([encoder.finish()]);
+        this.particleBufferA = nextA;
+        this.particleBufferB = nextB;
+        this.capacity = capacity;
+        this.bindParticles();
+        previousA.destroy();
+        previousB.destroy();
+        return true;
+    }
 
-        this.particleBufferA = this.device.createBuffer({
-            size: particleData.byteLength,
-            usage:
-            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
-        }); // valid to write to
-        this.particleBufferB = this.device.createBuffer({
-            size: particleData.byteLength,
-            usage:
-            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX,
-        }); //can read from
-
-        this.device.queue.writeBuffer(this.particleBufferA,  0, particleData);
-        this.device.queue.writeBuffer(this.particleBufferB,  0, particleData);
-
-        
+    initBuffers() {
+        this.particleBufferA = this.particleBuffer(this.capacity);
+        this.particleBufferB = this.particleBuffer(this.capacity);
+        let resizing = false;
+        const requested = () => Math.min(maxParticles, Math.round(10 ** Number(countSlider.value)));
+        countSlider.addEventListener('input', async () => {
+            automaticQuality = false;
+            countLabel.textContent = requested().toLocaleString();
+            if (resizing) return;
+            resizing = true;
+            try {
+                while (requested() > this.capacity) {
+                    if (!await this.growParticles(requested())) return;
+                }
+                kNumObjects = requested();
+            } finally {
+                resizing = false;
+            }
+        });
 
 
        this.particleVertexLayout = {
@@ -461,48 +492,22 @@ class Renderer {
     }
 }
 
-        this.computeBindGroupA = this.device.createBindGroup({
-            layout: this.computeBindGroupLayout,
-            entries: [{
-                binding: 0,
-                resource: { buffer: this.particleBufferA } // No 'visibility' property inside createBindGroup
-            },
-            {
-                binding:1,
-                resource: {buffer: this.particleBufferB }
-            },
-            {
-                binding:2,
-                resource: {buffer:this.simParamBuffer}
-            },
-            {
-                binding:3,
-                resource: {buffer:this.slotBuffer!}
-            }
-            ],
+        this.bindParticles();
+    }
+
+    private bindParticles() {
+        const { device, computeBindGroupLayout, particleBufferA, particleBufferB, simParamBuffer, slotBuffer } = this;
+        if (!device || !computeBindGroupLayout || !particleBufferA || !particleBufferB || !simParamBuffer || !slotBuffer) {
+            throw new Error('Particle buffers are not initialized');
+        }
+        const bind = (output: GPUBuffer, input: GPUBuffer) => device.createBindGroup({
+            layout: computeBindGroupLayout,
+            entries: [output, input, simParamBuffer, slotBuffer].map((buffer, binding) => ({
+                binding, resource: { buffer },
+            })),
         });
-        this.computeBindGroupB = this.device.createBindGroup({
-            layout: this.computeBindGroupLayout,
-            entries: [{
-                binding: 0,
-                resource: { buffer: this.particleBufferB } // No 'visibility' property inside createBindGroup
-            },
-            {
-                binding:1,
-                resource: {buffer: this.particleBufferA }
-            },
-            {
-                binding:2,
-                resource: {buffer:this.simParamBuffer}
-            },
-            {
-                binding:3,
-                resource: {buffer:this.slotBuffer!}
-            }
-            ],
-        });
-        
-        
+        this.computeBindGroupA = bind(particleBufferA, particleBufferB);
+        this.computeBindGroupB = bind(particleBufferB, particleBufferA);
     }
      resizeCanvas(canvas:HTMLCanvasElement){
         const displayWidth = canvas.clientWidth;
@@ -537,6 +542,11 @@ class Renderer {
         
         if (time - lastReportTime > 1){
         lastReportTime = time
+        if (automaticQuality && frameTimes.length >= 60 && avgfps > 1 / 35 && kNumObjects > 2000) {
+            kNumObjects = Math.max(2000, Math.floor(kNumObjects * 0.75));
+            countSlider.value = String(Math.log10(kNumObjects));
+            countLabel.textContent = kNumObjects.toLocaleString();
+        }
         }
 
             infoElem.textContent = `\
@@ -608,7 +618,8 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
         if (pendingSlots) {
             this.device.queue.writeBuffer(this.slotBuffer!, 0, pendingSlots as Float32Array<ArrayBuffer>);
             pendingSlots = null;
-            shapeStart = time;
+            if (restartLaunch) shapeStart = time;
+            restartLaunch = false;
         }
         morph += (morphTarget - morph) * Math.min(1, dt * 2.5);
 
@@ -619,6 +630,7 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
         simParamData[4] = time - shapeStart;
         simParamDataU32[5] = N_SAMPLES;
         simParamDataU32[6] = animMode;
+        simParamData[7] = Number(spreadSlider.value);
         this.device.queue.writeBuffer(this.simParamBuffer, 0, simParamData);
         //unifrom for some small data
         const commandEncoder = this.device.createCommandEncoder();
@@ -669,50 +681,200 @@ if (keysPressed['d'] || keysPressed['arrowright']) {
     }
 }
 const renderer = new Renderer();
-renderer.init();
+renderer.init().catch(error => { infoElem!.textContent = error.message; });
 
 // ---- prompt box: type a word, the swarm becomes it ----
 const promptBox = document.querySelector('#prompt') as HTMLInputElement;
 const statusElem = document.querySelector('#status') as HTMLElement;
+const credit = document.querySelector('#credit') as HTMLAnchorElement;
 const MATCH_THRESHOLD = 0.5; // below this the word isn't confidently any emoji, so we spell it out instead
 
 let currentShape = '';
-function showShape(key: string, makeSlots: () => Float32Array, anim: number) {
+let currentShapeData: Shape | null = null;
+function showShape(key: string, makeShape: () => Shape, anim: number, art?: ArtSet) {
     morphTarget = 1;
     if (key === currentShape) return; // same match as before: leave the swarm where it is
     currentShape = key;
-    pendingSlots = makeSlots();
+    credit.hidden = !art;
+    if (art) {
+        credit.textContent = `art: ${art.name} by ${art.author} (${art.license})`;
+        credit.href = art.url;
+    }
+    currentShapeData = makeShape();
+    pendingSlots = currentShapeData.slots; // flat version flies in straight away
+    restartLaunch = true;
     animMode = anim;
+    void addDepth(key, currentShapeData).catch(error => { depthLabel.textContent = String(error); });
 }
+
+// ---- depth: if there's a GPU, the flat shape inflates into a sculpture ----
+const depthToggle = document.querySelector('#depth') as HTMLInputElement;
+const depthLabel = document.querySelector('#depthLabel') as HTMLElement;
+let depthReady = false;
+
+async function addDepth(key: string, shape: Shape) {
+    if (shape !== currentShapeData || key !== currentShape || !depthReady || !depthToggle.checked || !shape.depthable) return;
+    const t0 = performance.now();
+    const depth = await estimateDepth(shape.image);
+    if (shape !== currentShapeData || key !== currentShape || !depthToggle.checked) return;
+    if (!depth) { setTimeout(() => addDepth(key, shape), 80); return; } // model busy with the previous one
+    pendingSlots = withDepth(shape, depth);
+    console.log(`depth for ${key}: ${(performance.now() - t0).toFixed(0)} ms`);
+}
+
+depthToggle.addEventListener('change', () => {
+    if (!currentShapeData) return;
+    if (depthToggle.checked) addDepth(currentShape, currentShapeData);
+    else pendingSlots = currentShapeData.slots; // flatten back
+});
+
+loadDepth(s => { depthLabel.textContent = s; })
+    .then(ok => {
+        depthReady = ok;
+        if (!ok) depthToggle.disabled = true;
+        else if (currentShapeData) addDepth(currentShape, currentShapeData);
+    })
+    .catch(err => { console.error(err); depthLabel.textContent = 'failed to load'; depthToggle.disabled = true; });
 
 let semanticReady = false;
 let requestId = 0;
 let debounceTimer: number | undefined;
+const turbo = document.querySelector<HTMLInputElement>('#turbo')!;
+const regenerate = document.querySelector<HTMLButtonElement>('#regenerate')!;
+const generationStatus = document.querySelector<HTMLElement>('#generationStatus')!;
+const stability = document.querySelector<HTMLAnchorElement>('#stability')!;
+let generator: Worker | undefined;
+let generationId = 0;
+let generationTimer: number | undefined;
+let generatedPrompt = '';
+
+function stopGenerator(reason = '') {
+    generationId++;
+    clearTimeout(generationTimer);
+    generator?.terminate();
+    generator = undefined;
+    turbo.checked = false;
+    regenerate.hidden = stability.hidden = true;
+    generationStatus.textContent = reason ? reason + ' · Using picture search' : '';
+    generatedPrompt = '';
+    if (promptBox.value.trim()) schedulePrompt();
+}
+
+async function receiveGeneration(event: MessageEvent) {
+    if (event.target !== generator) return;
+    const { id, message, failed, rgba } = event.data;
+    if (failed) return stopGenerator(message);
+    if (id !== generationId || !turbo.checked || !promptBox.value.trim()) return;
+    if (message) {
+        generationStatus.textContent = message;
+        return;
+    }
+    try {
+        const shape = await shapeFromGeneration(new ImageData(rgba, 512, 512));
+        if (id !== generationId) return;
+        requestId++;
+        clearTimeout(debounceTimer);
+        generatedPrompt = promptBox.value.trim();
+        showShape('generated:' + id, () => shape, ANIM_IDLE);
+        statusElem.textContent = '';
+        generationStatus.textContent = '';
+    } catch (error) {
+        if (id === generationId) stopGenerator(String(error));
+    }
+}
+
+function scheduleGeneration(delay: number) {
+    const id = ++generationId;
+    clearTimeout(generationTimer);
+    generator?.postMessage({ id, text: '' });
+    const text = promptBox.value.trim();
+    regenerate.disabled = !text;
+    generationStatus.textContent = '';
+    if (!turbo.checked || !text) return;
+    generationTimer = window.setTimeout(() => {
+        try {
+            if (!generator) {
+                generator = new Worker(new URL('./turbo.worker.ts', import.meta.url), { type: 'module' });
+                generator.onmessage = receiveGeneration;
+                generator.onerror = () => stopGenerator('SD-Turbo worker failed');
+            }
+            generationStatus.textContent = 'Preparing SD-Turbo…';
+            generator.postMessage({ id, text });
+        } catch (error) {
+            stopGenerator(String(error));
+        }
+    }, delay);
+}
+
+turbo.addEventListener('change', () => {
+    if (!turbo.checked) return stopGenerator();
+    regenerate.hidden = stability.hidden = false;
+    void navigator.storage?.persist?.().catch(() => false);
+    scheduleGeneration(0);
+});
+regenerate.addEventListener('click', () => scheduleGeneration(0));
+promptBox.addEventListener('input', () => {
+    generatedPrompt = '';
+    scheduleGeneration(600);
+});
 
 async function onPromptChanged() {
     const text = promptBox.value.trim();
+    if (text && generatedPrompt === text) return;
     const id = ++requestId;
-    if (!text) { morphTarget = 0; currentShape = ''; statusElem.textContent = ''; return; }
+    if (!text) {
+        morphTarget = 0;
+        currentShape = '';
+        currentShapeData = null;
+        statusElem.textContent = '';
+        credit.hidden = true;
+        return;
+    }
     if (!semanticReady) { showShape('text:' + text, () => shapeFromText(text), ANIM_IDLE); return; }
 
-    const { top } = await search(text);
+    const top = await search(text);
     if (id !== requestId) return; // you typed more while we were searching, a newer result is coming
 
     const best = top[0];
     statusElem.innerHTML = top.map((m, k) =>
-        `<span class="${k === 0 && m.score >= MATCH_THRESHOLD ? 'win' : ''}">${m.emoji} ${m.name} <b>${m.score.toFixed(2)}</b></span>`
+        `<span class="${k === 0 && m.score >= MATCH_THRESHOLD ? 'win' : ''}">${m.emoji ?? '✦'} ${m.name} <b>${m.score.toFixed(2)}</b></span>`
     ).join('');
-    if (best.score >= MATCH_THRESHOLD) showShape('emoji:' + best.emoji, () => shapeFromEmoji(best.emoji), animFor(best.emoji));
-    else showShape('text:' + text, () => shapeFromText(text), ANIM_IDLE);
+    if (best.score < MATCH_THRESHOLD) {
+        showShape('text:' + text, () => shapeFromText(text), ANIM_IDLE);
+    } else if (best.emoji) {
+        const emoji = best.emoji;
+        showShape('emoji:' + emoji, () => shapeFromEmoji(emoji), best.anim);
+    } else {
+        const { index, set } = best.picture!;
+        const key = 'picture:' + index;
+        if (key === currentShape) return;
+        const shape = await shapeFromSvg(await pictureSvg(index), best.name, set.mono);
+        if (id !== requestId) return; // the drawing arrived too late, you've moved on
+        showShape(key, () => shape, best.anim, set);
+    }
 }
 
-promptBox.addEventListener('input', () => {
+function schedulePrompt() {
+    requestId++; // whatever is still in flight is out of date
     clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(onPromptChanged, 120);
-});
+    debounceTimer = window.setTimeout(() => {
+        void onPromptChanged().catch(error => { console.error(error); statusElem.textContent = String(error); });
+    }, 120);
+}
+promptBox.addEventListener('input', schedulePrompt);
 
-loadSemantic(s => { statusElem.textContent = s; })
-    .then(() => { semanticReady = true; if (promptBox.value.trim()) onPromptChanged(); })
+loadSemantic(s => { if (!generatedPrompt) statusElem.textContent = s; })
+    .then(() => {
+        semanticReady = true;
+        if (promptBox.value.trim()) schedulePrompt();
+        // the app is usable now, so the bigger library can load without anyone waiting for it
+        loadPictures()
+            .then(count => {
+                promptBox.placeholder = `type anything… ${count.toLocaleString()} shapes`;
+                if (promptBox.value.trim()) schedulePrompt(); // there may be a better match now
+            })
+            .catch(err => console.error('extra pictures failed to load, emojis still work', err));
+    })
     .catch(err => { console.error(err); statusElem.textContent = 'AI model failed to load, spelling words out instead'; });
 
 // drop an image anywhere: the swarm becomes it
@@ -721,9 +883,13 @@ window.addEventListener('drop', async e => {
     e.preventDefault();
     const file = e.dataTransfer?.files[0];
     if (!file || !file.type.startsWith('image/')) return;
-    requestId++;
     promptBox.value = '';
+    generatedPrompt = '';
+    scheduleGeneration(0);
+    const id = ++requestId;
+    clearTimeout(debounceTimer);
     statusElem.textContent = `🖼️ ${file.name}`;
-    const slots = await shapeFromImage(file);
-    showShape('image:' + file.name + Date.now(), () => slots, ANIM_IDLE);
+    const shape = await shapeFromImage(file);
+    if (id !== requestId) return;
+    showShape('image:' + file.name + Date.now(), () => shape, ANIM_IDLE);
 });
